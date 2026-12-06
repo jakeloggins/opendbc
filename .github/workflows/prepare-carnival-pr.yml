@@ -1,0 +1,285 @@
+# Create this file on jakeloggins/opendbc's DEFAULT branch at:
+# .github/workflows/prepare-carnival-pr.yml
+# Run it manually from Actions. It creates only the named feature branch.
+# The helper itself is excluded from the feature branch and upstream PR diff.
+name: Prepare Carnival PR branch
+
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: carnival-pr-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      CARNIVAL_BASE: 5c82036a81b5598e376e7d4ebdcf6adc79844f91
+      CARNIVAL_BRANCH: carnival-2026-lxs
+      CARNIVAL_EXPECTED_TREE: e3f07588597ec4a315aa070578313db6f6718bf7
+    steps:
+      - name: Verify repository, owner, and manual trigger
+        shell: bash
+        env:
+          CARNIVAL_REPOSITORY: ${{ github.repository }}
+          CARNIVAL_ACTOR: ${{ github.actor }}
+          CARNIVAL_TRIGGER_ACTOR: ${{ github.triggering_actor }}
+          CARNIVAL_EVENT: ${{ github.event_name }}
+          CARNIVAL_REF: ${{ github.ref }}
+          CARNIVAL_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          CARNIVAL_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          if [[ "$CARNIVAL_REPOSITORY" != "jakeloggins/opendbc" ||
+                "$CARNIVAL_ACTOR" != "jakeloggins" ||
+                "$CARNIVAL_TRIGGER_ACTOR" != "jakeloggins" ||
+                "$CARNIVAL_EVENT" != "workflow_dispatch" ||
+                "$CARNIVAL_REF" != "refs/heads/$CARNIVAL_DEFAULT_BRANCH" ||
+                "$CARNIVAL_PRIVATE" != "false" ]]; then
+            echo "::error::Run this helper yourself from the default branch of your public jakeloggins/opendbc fork."
+            exit 1
+          fi
+
+      - name: Check out the exact recorded opendbc revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 5c82036a81b5598e376e7d4ebdcf6adc79844f91
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Prepare and publish the reviewed branch
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CARNIVAL_BASE"
+          test -z "$(git status --porcelain)"
+          git switch --create "$CARNIVAL_BRANCH" "$CARNIVAL_BASE"
+
+          CARNIVAL_PATCH="$RUNNER_TEMP/carnival-reviewed.patch"
+          cat > "$CARNIVAL_PATCH" <<'CARNIVAL_REVIEWED_PATCH'
+          diff --git a/opendbc/car/hyundai/interface.py b/opendbc/car/hyundai/interface.py
+          index a0dd8e2..6dd4180 100644
+          --- a/opendbc/car/hyundai/interface.py
+          +++ b/opendbc/car/hyundai/interface.py
+          @@ -62,6 +62,16 @@ class CarInterface(CarInterfaceBase):
+                   # no LKA steering
+                   if 0x1cf not in fingerprint[CAN.ECAN]:
+                     ret.flags |= HyundaiFlags.CANFD_ALT_BUTTONS.value
+          +
+          +        if candidate == CAR.KIA_CARNIVAL_4TH_GEN and any(
+          +          fw.ecu == Ecu.fwdCamera and fw.fwVersion == b'\xf1\x00KA4 MFC  AT USA LHD 1.00 1.00 99210-R0700 250324'
+          +          for fw in car_fw
+          +        ):
+          +          # This 2026 US gas camera sends SCC_CONTROL on CAM, unlike older Carnivals.
+          +          ret.flags &= ~HyundaiFlags.CANFD_RADAR_SCC.value
+          +          # Only stock longitudinal has been captured for this camera variant.
+          +          ret.alphaLongitudinalAvailable = False
+          +
+                   if not ret.flags & HyundaiFlags.CANFD_RADAR_SCC:
+                     ret.flags |= HyundaiFlags.CANFD_CAMERA_SCC.value
+           
+          diff --git a/opendbc/car/hyundai/tests/test_hyundai.py b/opendbc/car/hyundai/tests/test_hyundai.py
+          index 2e713d9..003c184 100644
+          --- a/opendbc/car/hyundai/tests/test_hyundai.py
+          +++ b/opendbc/car/hyundai/tests/test_hyundai.py
+          @@ -1,6 +1,6 @@
+           import unittest
+           
+          -from opendbc.car import gen_empty_fingerprint
+          +from opendbc.car import Bus, gen_empty_fingerprint
+           from opendbc.car.structs import CarParams
+           from opendbc.car.fw_versions import build_fw_dict
+           from opendbc.car.hyundai.interface import CarInterface
+          @@ -12,6 +12,7 @@ from opendbc.car.hyundai.values import CAR, DATE_FW_ECUS, \
+                                                    HyundaiFlags, get_platform_codes, HyundaiSafetyFlags, \
+                                                    NON_SCC_CAR, match_fw_to_car_fuzzy
+           from opendbc.car.hyundai.fingerprints import FW_VERSIONS
+          +from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP
+           from opendbc.testing import fuzzy_test
+           
+           Ecu = CarParams.Ecu
+          @@ -53,6 +54,82 @@ def cars_with(flags):
+             return {c for c in CAR if c.config.flags & flags}
+           
+           
+          +class TestCarnivalCameraScc(unittest.TestCase):
+          +  CAMERA_FW = b'\xf1\x00KA4 MFC  AT USA LHD 1.00 1.00 99210-R0700 250324'
+          +
+          +  @staticmethod
+          +  def fingerprint():
+          +    fingerprint = gen_empty_fingerprint()
+          +    fingerprint[0] = {0x40: 32, 0x1AA: 16, 0x1BA: 24, 0x1FA: 32}
+          +    fingerprint[2] = {0x161: 32, 0x162: 32, 0x1A0: 32}
+          +    return fingerprint
+          +
+          +  @staticmethod
+          +  def camera_fw(version):
+          +    return CarParams.CarFw(ecu=Ecu.fwdCamera, address=0x7C4, fwVersion=version)
+          +
+          +  def test_recorded_camera_uses_camera_scc_with_stock_longitudinal(self):
+          +    for alpha_long in (False, True):
+          +      with self.subTest(alpha_long=alpha_long):
+          +        fingerprint = self.fingerprint()
+          +        car_fw = [self.camera_fw(self.CAMERA_FW)]
+          +        CP = CarInterface.get_params(CAR.KIA_CARNIVAL_4TH_GEN, fingerprint, car_fw, alpha_long, False, False)
+          +        CP_SP = CarInterface.get_params_sp(CP, CAR.KIA_CARNIVAL_4TH_GEN, fingerprint, car_fw, alpha_long, False, False)
+          +
+          +        self.assertTrue(CP.flags & HyundaiFlags.CANFD_CAMERA_SCC)
+          +        self.assertFalse(CP.flags & HyundaiFlags.CANFD_RADAR_SCC)
+          +        self.assertFalse(CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG)
+          +        self.assertEqual(CP.safetyConfigs[-1].safetyParam, HyundaiSafetyFlags.CANFD_ALT_BUTTONS | HyundaiSafetyFlags.CAMERA_SCC)
+          +        self.assertTrue(CP_SP.flags & HyundaiFlagsSP.CCNC)
+          +        self.assertTrue(CP_SP.safetyParam & HyundaiSafetyFlagsSP.CCNC)
+          +        self.assertFalse(CP.alphaLongitudinalAvailable)
+          +        self.assertFalse(CP.openpilotLongitudinalControl)
+          +        self.assertTrue(CP.pcmCruise)
+          +        self.assertFalse(CP.radarUnavailable)
+          +
+          +        # The recorded failure was a subscription to unsent SCC_CONTROL on bus 0.
+          +        CI = CarInterface(CP, CP_SP)
+          +        CI.update([])
+          +        self.assertNotIn(0x1A0, CI.can_parsers[Bus.pt].addresses)
+          +        self.assertIn(0x1A0, CI.can_parsers[Bus.cam].addresses)
+          +
+          +  def test_other_firmware_keeps_radar_scc(self):
+          +    cases = {
+          +      "no firmware": [],
+          +      "legacy camera": [self.camera_fw(b'\xf1\x00KA4 MFC  AT USA LHD 1.00 1.06 99210-R0000 220221')],
+          +      "hybrid camera": [self.camera_fw(b'\xf1\x00KA4HMFC  AT USA LHD 1.00 1.00 99210-R0700 250324')],
+          +      "unobserved camera revision": [self.camera_fw(self.CAMERA_FW[:-1] + b'5')],
+          +      "wrong ECU": [CarParams.CarFw(ecu=Ecu.fwdRadar, address=0x7D0, fwVersion=self.CAMERA_FW)],
+          +    }
+          +    for name, car_fw in cases.items():
+          +      with self.subTest(case=name):
+          +        CP = CarInterface.get_params(CAR.KIA_CARNIVAL_4TH_GEN, self.fingerprint(), car_fw, True, False, False)
+          +        self.assertTrue(CP.flags & HyundaiFlags.CANFD_RADAR_SCC)
+          +        self.assertFalse(CP.flags & HyundaiFlags.CANFD_CAMERA_SCC)
+          +        self.assertFalse(CP.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CAMERA_SCC)
+          +        self.assertTrue(CP.alphaLongitudinalAvailable)
+          +        self.assertTrue(CP.openpilotLongitudinalControl)
+          +
+          +  def test_other_platform_keeps_existing_configuration(self):
+          +    CP = CarInterface.get_params(CAR.KIA_SORENTO_4TH_GEN, self.fingerprint(), [self.camera_fw(self.CAMERA_FW)], True, False, False)
+          +    self.assertTrue(CP.flags & HyundaiFlags.CANFD_RADAR_SCC)
+          +    self.assertFalse(CP.flags & HyundaiFlags.CANFD_CAMERA_SCC)
+          +    self.assertTrue(CP.alphaLongitudinalAvailable)
+          +    self.assertTrue(CP.openpilotLongitudinalControl)
+          +
+          +  def test_lka_steering_keeps_existing_configuration(self):
+          +    for address, length in ((0x50, 16), (0x110, 32)):
+          +      with self.subTest(lka_message=hex(address)):
+          +        fingerprint = self.fingerprint()
+          +        fingerprint[2][address] = length
+          +        CP = CarInterface.get_params(CAR.KIA_CARNIVAL_4TH_GEN, fingerprint, [self.camera_fw(self.CAMERA_FW)], False, False, False)
+          +        baseline = CarInterface.get_params(CAR.KIA_CARNIVAL_4TH_GEN, fingerprint, [], False, False, False)
+          +        self.assertTrue(CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG)
+          +        self.assertTrue(CP.flags & HyundaiFlags.CANFD_RADAR_SCC)
+          +        self.assertFalse(CP.flags & HyundaiFlags.CANFD_CAMERA_SCC)
+          +        self.assertEqual(CP.to_dict(), baseline.to_dict())
+          +
+          +
+           class TestHyundaiFingerprint(unittest.TestCase):
+             def test_feature_detection(self):
+               # LKA steering
+          diff --git a/opendbc/sunnypilot/car/hyundai/fingerprints_ext.py b/opendbc/sunnypilot/car/hyundai/fingerprints_ext.py
+          index d6f8456..e5bd769 100644
+          --- a/opendbc/sunnypilot/car/hyundai/fingerprints_ext.py
+          +++ b/opendbc/sunnypilot/car/hyundai/fingerprints_ext.py
+          @@ -182,9 +182,11 @@ FW_VERSIONS_EXT = {
+               (Ecu.fwdCamera, 0x7c4, None): [
+                 b'\xf1\x00KA4HMFC  AT USA LHD 1.00 1.00 99210-R0700 250324',
+                 b'\xf1\x00KA4HMFC  AT USA LHD 1.00 1.05 99210-R0500 240305',
+          +      b'\xf1\x00KA4 MFC  AT USA LHD 1.00 1.00 99210-R0700 250324',
+               ],
+               (Ecu.fwdRadar, 0x7d0, None): [
+                 b'\xf1\x00KAhe RDR -----      1.00 1.01 99110-ES500         ',
+          +      b'\xf1\x00KA4_ RDR -----      1.00 1.01 99110-R0510         ',
+               ],
+             },
+             CAR.HYUNDAI_TUCSON_4TH_GEN: {
+          CARNIVAL_REVIEWED_PATCH
+          python3 - "$CARNIVAL_PATCH" <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+          expected = "ce4afed9be74f0d078ea08d20e6338649f5508f3bf6f37f6131e7ec1bd0ff299"
+          actual = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()
+          if actual != expected:
+              raise SystemExit("Embedded patch integrity check failed; copy the complete reviewed workflow again.")
+          PY
+
+          git apply --check "$CARNIVAL_PATCH"
+          git apply "$CARNIVAL_PATCH"
+          git diff --check
+          CARNIVAL_EXPECTED_DIFF="$RUNNER_TEMP/carnival-expected-numstat.txt"
+          cat > "$CARNIVAL_EXPECTED_DIFF" <<'CARNIVAL_EXPECTED_DIFF'
+          10	0	opendbc/car/hyundai/interface.py
+          78	1	opendbc/car/hyundai/tests/test_hyundai.py
+          2	0	opendbc/sunnypilot/car/hyundai/fingerprints_ext.py
+          CARNIVAL_EXPECTED_DIFF
+          git diff --numstat "$CARNIVAL_BASE" | cmp - "$CARNIVAL_EXPECTED_DIFF"
+          git diff --stat "$CARNIVAL_BASE"
+          git add -- opendbc/car/hyundai/interface.py
+          git add -- opendbc/car/hyundai/tests/test_hyundai.py
+          git add -- opendbc/sunnypilot/car/hyundai/fingerprints_ext.py
+          CARNIVAL_TREE=$(git write-tree)
+          test "$CARNIVAL_TREE" = "$CARNIVAL_EXPECTED_TREE"
+
+          CARNIVAL_REMOTE=$(git ls-remote --heads origin "refs/heads/$CARNIVAL_BRANCH")
+          if [[ -n "$CARNIVAL_REMOTE" ]]; then
+            git fetch --no-tags origin "refs/heads/$CARNIVAL_BRANCH:refs/remotes/origin/$CARNIVAL_BRANCH"
+            CARNIVAL_COMMIT=$(git rev-parse "refs/remotes/origin/$CARNIVAL_BRANCH")
+            if [[ "$(git rev-parse "$CARNIVAL_COMMIT^{tree}")" != "$CARNIVAL_TREE" ]] ||
+               ! git merge-base --is-ancestor "$CARNIVAL_BASE" "$CARNIVAL_COMMIT"; then
+              echo "::error::The target branch already exists with different content. Nothing was pushed. Review that branch before continuing."
+              exit 1
+            fi
+            CARNIVAL_RESULT="Reused the existing identical branch; no push was needed."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            cat > "$RUNNER_TEMP/carnival-commit-message.txt" <<'CARNIVAL_COMMIT_MESSAGE'
+          Hyundai: recognize US 2026 Carnival LXS camera-SCC variant
+          
+          Add the recorded US 2026 Carnival LXS camera and radar firmware IDs.
+          For that exact camera on the non-LKA steering path, select the existing
+          camera-SCC configuration and keep alpha longitudinal unavailable.
+          
+          Add regression coverage for the identified variant and preserve the
+          existing older-Carnival and LKA-steering configurations.
+          
+          Assisted-by: ChatGPT
+          CARNIVAL_COMMIT_MESSAGE
+            git commit --file "$RUNNER_TEMP/carnival-commit-message.txt"
+            test "$(git rev-parse HEAD^)" = "$CARNIVAL_BASE"
+            CARNIVAL_COMMIT=$(git rev-parse HEAD)
+            git push origin "HEAD:refs/heads/$CARNIVAL_BRANCH"
+            CARNIVAL_PUBLISHED=$(git ls-remote --heads origin "refs/heads/$CARNIVAL_BRANCH" | cut -f1)
+            test "$CARNIVAL_PUBLISHED" = "$CARNIVAL_COMMIT"
+            CARNIVAL_RESULT="Created the reviewed branch with an ordinary non-force push."
+          fi
+
+          echo "commit=$CARNIVAL_COMMIT" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Carnival PR branch ready"
+            echo
+            echo "$CARNIVAL_RESULT"
+            echo
+            echo "Commit: \`$CARNIVAL_COMMIT\`"
+            echo
+            echo "[Review the branch](https://github.com/jakeloggins/opendbc/tree/$CARNIVAL_BRANCH)"
+            echo
+            echo "[Open the upstream comparison](https://github.com/sunnypilot/opendbc/compare/master...jakeloggins:$CARNIVAL_BRANCH?expand=1)"
+            echo
+            echo "Choose Create draft pull request and paste the supplied PR description. This helper has not opened a PR."
+            echo
+            echo "The helper workflow is excluded from this branch. Active vehicle support still requires the supplied diagnostic checks."
+          } >> "$GITHUB_STEP_SUMMARY"
