@@ -1,0 +1,406 @@
+# Copy this complete file into jakeloggins/opendbc's default branch.
+# Manual helper: creates only carnival-2026-rxcheck; never updates existing refs.
+name: Prepare Carnival RX-check source branch
+
+"on":
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: carnival-rxcheck-opendbc
+  cancel-in-progress: false
+
+jobs:
+  create:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      DESTINATION_REPOSITORY: jakeloggins/opendbc
+    steps:
+      - name: Require the owner and default branch
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          repo = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())['repository']
+          assert os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch', 'Run manually from Actions.'
+          assert os.environ['GITHUB_REPOSITORY'] == os.environ['DESTINATION_REPOSITORY'], 'Wrong repository.'
+          assert os.environ['GITHUB_ACTOR'] == 'jakeloggins', 'Only jakeloggins may run this helper.'
+          assert os.environ['GITHUB_TRIGGERING_ACTOR'] == 'jakeloggins', 'Only the owner may rerun it.'
+          assert repo['full_name'] == os.environ['DESTINATION_REPOSITORY'], 'Wrong event repository.'
+          assert repo['owner']['login'] == 'jakeloggins' and repo['fork'] and not repo['private'], 'Use your public personal fork.'
+          assert os.environ['GITHUB_REF'] == 'refs/heads/' + repo['default_branch'], 'Run from the default branch.'
+          PY
+
+      - name: Read the exact existing source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: jakeloggins/opendbc
+          ref: b875a5105d479d44d448964f27b9d4ab56ab8f8c
+          path: source
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            opendbc/safety/modes/hyundai_canfd.h
+            opendbc/safety/tests/test_hyundai_canfd.py
+          sparse-checkout-cone-mode: false
+          submodules: false
+          lfs: false
+          persist-credentials: false
+
+      - name: Prepare and verify the exact reviewed tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/carnival-rx.patch" <<'CARNIVAL_RX_PATCH'
+          diff --git a/opendbc/safety/modes/hyundai_canfd.h b/opendbc/safety/modes/hyundai_canfd.h
+          index e5380ed..bf79708 100644
+          --- a/opendbc/safety/modes/hyundai_canfd.h
+          +++ b/opendbc/safety/modes/hyundai_canfd.h
+          @@ -29,20 +29,21 @@
+           
+           // *** Addresses checked in rx hook ***
+           // EV, ICE, HYBRID: ACCELERATOR (0x35), ACCELERATOR_BRAKE_ALT (0x100), ACCELERATOR_ALT (0x105)
+          -#define HYUNDAI_CANFD_COMMON_RX_CHECKS(pt_bus)                                                                          \
+          -  {.msg = {{0x35, (pt_bus), 32, 100U, .max_counter = 0xffU, .ignore_quality_flag = true},                  \
+          -           {0x100, (pt_bus), 32, 100U, .max_counter = 0xffU, .ignore_quality_flag = true},                 \
+          -           {0x105, (pt_bus), 32, 100U, .max_counter = 0xffU, .ignore_quality_flag = true}}},               \
+          +#define HYUNDAI_CANFD_GAS_RX_CHECK(addr, pt_bus) \
+          +  {.msg = {{(addr), (pt_bus), 32, 100U, .max_counter = 0xffU, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+          +
+          +#define HYUNDAI_CANFD_COMMON_RX_CHECKS(pt_bus, gas_addr) \
+          +  HYUNDAI_CANFD_GAS_RX_CHECK((gas_addr), (pt_bus)) \
+             {.msg = {{0x175, (pt_bus), 24, 50U, .max_counter = 0xffU, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+             {.msg = {{0xa0, (pt_bus), 24, 100U, .max_counter = 0xffU, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+             {.msg = {{0xea, (pt_bus), 24, 100U, .max_counter = 0xffU, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+           
+          -#define HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(pt_bus)                                                                                            \
+          -  HYUNDAI_CANFD_COMMON_RX_CHECKS(pt_bus)                                                                                                       \
+          +#define HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(pt_bus, gas_addr)                                                                                            \
+          +  HYUNDAI_CANFD_COMMON_RX_CHECKS((pt_bus), (gas_addr))                                                                                                       \
+             {.msg = {{0x1cf, (pt_bus), 8, 50U, .ignore_checksum = true, .max_counter = 0xfU, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+           
+          -#define HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(pt_bus)                                                                                              \
+          -  HYUNDAI_CANFD_COMMON_RX_CHECKS(pt_bus)                                                                                                         \
+          +#define HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(pt_bus, gas_addr)                                                                                              \
+          +  HYUNDAI_CANFD_COMMON_RX_CHECKS((pt_bus), (gas_addr))                                                                                                         \
+             {.msg = {{0x1aa, (pt_bus), 16, 50U, .ignore_checksum = true, .max_counter = 0xffU, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+           
+           // SCC_CONTROL (from ADAS unit or camera)
+          @@ -277,25 +278,34 @@ static safety_config hyundai_canfd_init(uint16_t param) {
+           
+             hyundai_common_init(param);
+           
+          +  // Monitor the same accelerator message as the decoder, regardless of other messages on the bus.
+          +  const unsigned int gas_msg_index = safety_setup.hyundai_ev_gas_signal ? 0U : (safety_setup.hyundai_hybrid_gas_signal ? 2U : 1U);
+          +
+             safety_setup.hyundai_canfd_alt_buttons = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ALT_BUTTONS);
+             safety_setup.hyundai_canfd_lka_steer_msg_alt = GET_FLAG(param, HYUNDAI_PARAM_CANFD_LKA_STEER_MSG_ALT);
+           
+             safety_config ret;
+             if (safety_setup.hyundai_longitudinal) {
+               if (safety_setup.hyundai_canfd_lka_steer_msg) {
+          -      static const RxCheck hyundai_canfd_lka_steer_msg_long_rx_checks[] = {
+          -        HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(1)
+          +      static const RxCheck hyundai_canfd_lka_steer_msg_long_rx_checks[3][5] = {
+          +        {HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(1, 0x35U)},
+          +        {HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(1, 0x100U)},
+          +        {HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(1, 0x105U)},
+                 };
+           
+          -      ret = BUILD_SAFETY_CFG(hyundai_canfd_lka_steer_msg_long_rx_checks, HYUNDAI_CANFD_LKA_STEER_MSG_LONG_TX_MSGS);
+          +      ret = BUILD_SAFETY_CFG(hyundai_canfd_lka_steer_msg_long_rx_checks[gas_msg_index], HYUNDAI_CANFD_LKA_STEER_MSG_LONG_TX_MSGS);
+               } else {
+                 // Longitudinal checks for LFA steering
+          -      static const RxCheck hyundai_canfd_long_rx_checks[] = {
+          -        HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0)
+          +      static const RxCheck hyundai_canfd_long_rx_checks[3][5] = {
+          +        {HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0, 0x35U)},
+          +        {HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0, 0x100U)},
+          +        {HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0, 0x105U)},
+                 };
+           
+          -      static const RxCheck hyundai_canfd_alt_buttons_long_rx_checks[] = {
+          -        HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0)
+          +      static const RxCheck hyundai_canfd_alt_buttons_long_rx_checks[3][5] = {
+          +        {HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0, 0x35U)},
+          +        {HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0, 0x100U)},
+          +        {HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0, 0x105U)},
+                 };
+           
+                 static const CanMsg hyundai_canfd_lfa_steering_camera_scc_tx_msgs[] = {
+          @@ -312,9 +322,9 @@ static safety_config hyundai_canfd_init(uint16_t param) {
+                 };
+           
+                 if (safety_setup.hyundai_canfd_alt_buttons) {
+          -        SET_RX_CHECKS(hyundai_canfd_alt_buttons_long_rx_checks, ret);
+          +        SET_RX_CHECKS(hyundai_canfd_alt_buttons_long_rx_checks[gas_msg_index], ret);
+                 } else {
+          -        SET_RX_CHECKS(hyundai_canfd_long_rx_checks, ret);
+          +        SET_RX_CHECKS(hyundai_canfd_long_rx_checks[gas_msg_index], ret);
+                 }
+           
+                 if (safety_setup.hyundai_camera_scc) {
+          @@ -331,25 +341,27 @@ static safety_config hyundai_canfd_init(uint16_t param) {
+               if (safety_setup.hyundai_canfd_lka_steer_msg) {
+                 // *** LKA steering checks ***
+                 // E-CAN is on bus 1, SCC messages are sent on cars with ADRV ECU.
+          -      static const RxCheck hyundai_canfd_lka_steer_msg_rx_checks[] = {
+          -        HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(1)
+          -        HYUNDAI_CANFD_SCC_ADDR_CHECK(1)
+          +      static const RxCheck hyundai_canfd_lka_steer_msg_rx_checks[3][6] = {
+          +        {HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(1, 0x35U) HYUNDAI_CANFD_SCC_ADDR_CHECK(1)},
+          +        {HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(1, 0x100U) HYUNDAI_CANFD_SCC_ADDR_CHECK(1)},
+          +        {HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(1, 0x105U) HYUNDAI_CANFD_SCC_ADDR_CHECK(1)},
+                 };
+           
+          -      static const RxCheck hyundai_canfd_lka_steer_msg_alt_buttons_rx_checks[] = {
+          -        HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(1)
+          -        HYUNDAI_CANFD_SCC_ADDR_CHECK(1)
+          +      static const RxCheck hyundai_canfd_lka_steer_msg_alt_buttons_rx_checks[3][6] = {
+          +        {HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(1, 0x35U) HYUNDAI_CANFD_SCC_ADDR_CHECK(1)},
+          +        {HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(1, 0x100U) HYUNDAI_CANFD_SCC_ADDR_CHECK(1)},
+          +        {HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(1, 0x105U) HYUNDAI_CANFD_SCC_ADDR_CHECK(1)},
+                 };
+           
+                 if (safety_setup.hyundai_canfd_alt_buttons) {
+          -        SET_RX_CHECKS(hyundai_canfd_lka_steer_msg_alt_buttons_rx_checks, ret);
+          +        SET_RX_CHECKS(hyundai_canfd_lka_steer_msg_alt_buttons_rx_checks[gas_msg_index], ret);
+                   if (safety_setup.hyundai_canfd_lka_steer_msg_alt) {
+                     SET_TX_MSGS(HYUNDAI_CANFD_LKA_STEER_MSG_ALT_ALT_BUTTONS_TX_MSGS, ret);
+                   } else {
+                     SET_TX_MSGS(HYUNDAI_CANFD_LKA_STEER_MSG_ALT_BUTTONS_TX_MSGS, ret);
+                   }
+                 } else {
+          -        SET_RX_CHECKS(hyundai_canfd_lka_steer_msg_rx_checks, ret);
+          +        SET_RX_CHECKS(hyundai_canfd_lka_steer_msg_rx_checks[gas_msg_index], ret);
+                   if (safety_setup.hyundai_canfd_lka_steer_msg_alt) {
+                     SET_TX_MSGS(HYUNDAI_CANFD_LKA_STEER_MSG_ALT_TX_MSGS, ret);
+                   } else {
+          @@ -358,35 +370,39 @@ static safety_config hyundai_canfd_init(uint16_t param) {
+                 }
+               } else if (!safety_setup.hyundai_camera_scc) {
+                 // Radar sends SCC messages on these cars instead of camera
+          -      static const RxCheck hyundai_canfd_radar_scc_rx_checks[] = {
+          -        HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0)
+          -        HYUNDAI_CANFD_SCC_ADDR_CHECK(0)
+          +      static const RxCheck hyundai_canfd_radar_scc_rx_checks[3][6] = {
+          +        {HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0, 0x35U) HYUNDAI_CANFD_SCC_ADDR_CHECK(0)},
+          +        {HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0, 0x100U) HYUNDAI_CANFD_SCC_ADDR_CHECK(0)},
+          +        {HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0, 0x105U) HYUNDAI_CANFD_SCC_ADDR_CHECK(0)},
+                 };
+           
+          -      static const RxCheck hyundai_canfd_alt_buttons_radar_scc_rx_checks[] = {
+          -        HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0)
+          -        HYUNDAI_CANFD_SCC_ADDR_CHECK(0)
+          +      static const RxCheck hyundai_canfd_alt_buttons_radar_scc_rx_checks[3][6] = {
+          +        {HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0, 0x35U) HYUNDAI_CANFD_SCC_ADDR_CHECK(0)},
+          +        {HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0, 0x100U) HYUNDAI_CANFD_SCC_ADDR_CHECK(0)},
+          +        {HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0, 0x105U) HYUNDAI_CANFD_SCC_ADDR_CHECK(0)},
+                 };
+           
+                 SET_TX_MSGS(HYUNDAI_CANFD_LFA_STEERING_TX_MSGS, ret);
+           
+                 if (safety_setup.hyundai_canfd_alt_buttons) {
+          -        SET_RX_CHECKS(hyundai_canfd_alt_buttons_radar_scc_rx_checks, ret);
+          +        SET_RX_CHECKS(hyundai_canfd_alt_buttons_radar_scc_rx_checks[gas_msg_index], ret);
+                 } else {
+          -        SET_RX_CHECKS(hyundai_canfd_radar_scc_rx_checks, ret);
+          +        SET_RX_CHECKS(hyundai_canfd_radar_scc_rx_checks[gas_msg_index], ret);
+                 }
+               } else {
+                 // *** LFA steering checks ***
+                 // Camera sends SCC messages on LFA steering cars.
+                 // Both button messages exist on some platforms, so we ensure we track the correct one using flag
+          -      static const RxCheck hyundai_canfd_rx_checks[] = {
+          -        HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0)
+          -        HYUNDAI_CANFD_SCC_ADDR_CHECK(2)
+          +      static const RxCheck hyundai_canfd_rx_checks[3][6] = {
+          +        {HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0, 0x35U) HYUNDAI_CANFD_SCC_ADDR_CHECK(2)},
+          +        {HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0, 0x100U) HYUNDAI_CANFD_SCC_ADDR_CHECK(2)},
+          +        {HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0, 0x105U) HYUNDAI_CANFD_SCC_ADDR_CHECK(2)},
+                 };
+           
+          -      static const RxCheck hyundai_canfd_alt_buttons_rx_checks[] = {
+          -        HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0)
+          -        HYUNDAI_CANFD_SCC_ADDR_CHECK(2)
+          +      static const RxCheck hyundai_canfd_alt_buttons_rx_checks[3][6] = {
+          +        {HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0, 0x35U) HYUNDAI_CANFD_SCC_ADDR_CHECK(2)},
+          +        {HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0, 0x100U) HYUNDAI_CANFD_SCC_ADDR_CHECK(2)},
+          +        {HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0, 0x105U) HYUNDAI_CANFD_SCC_ADDR_CHECK(2)},
+                 };
+           
+                 static const CanMsg hyundai_canfd_lfa_steering_camera_scc_tx_msgs[] = {
+          @@ -407,9 +423,9 @@ static safety_config hyundai_canfd_init(uint16_t param) {
+                 }
+           
+                 if (safety_setup.hyundai_canfd_alt_buttons) {
+          -        SET_RX_CHECKS(hyundai_canfd_alt_buttons_rx_checks, ret);
+          +        SET_RX_CHECKS(hyundai_canfd_alt_buttons_rx_checks[gas_msg_index], ret);
+                 } else {
+          -        SET_RX_CHECKS(hyundai_canfd_rx_checks, ret);
+          +        SET_RX_CHECKS(hyundai_canfd_rx_checks[gas_msg_index], ret);
+                 }
+               }
+             }
+          diff --git a/opendbc/safety/tests/test_hyundai_canfd.py b/opendbc/safety/tests/test_hyundai_canfd.py
+          index 92aea3c..f1763c7 100755
+          --- a/opendbc/safety/tests/test_hyundai_canfd.py
+          +++ b/opendbc/safety/tests/test_hyundai_canfd.py
+          @@ -97,6 +97,46 @@ class TestHyundaiCanfdBase(hyundai_common.HyundaiButtonBase, common.CarSafetyTes
+                   self.assertTrue(self._rx(self.packer.make_can_msg_safety(msg, self.PT_BUS, {sig: 1})))
+                   self.assertFalse(self.safety.get_gas_pressed_prev())
+           
+          +  def test_configured_gas_after_other_messages(self):
+          +    # Other accelerator addresses can coexist, including frames with a different checksum format.
+          +    for name, signal in (("ACCELERATOR", "ACCELERATOR_PEDAL"), ("ACCELERATOR_ALT", "ACCELERATOR_PEDAL"),
+          +                         ("ACCELERATOR_BRAKE_ALT", "ACCELERATOR_PEDAL_PRESSED")):
+          +      if name == self.GAS_MSG[0]:
+          +        continue
+          +      for configured_first in (False, True):
+          +        for corrupt_other in (False, True):
+          +          with self.subTest(other=name, configured_first=configured_first, corrupt_other=corrupt_other):
+          +            self._reset_safety_hooks()
+          +            if configured_first:
+          +              self.assertTrue(self._rx(self._user_gas_msg(0)))
+          +            other = self.packer.make_can_msg_safety(name, self.PT_BUS, {signal: 1})
+          +            if corrupt_other:
+          +              other[0].data[0] ^= 1
+          +            self.assertTrue(self._rx(other))
+          +            self.assertFalse(self.safety.get_gas_pressed_prev())
+          +            self.assertTrue(self._rx(self._user_gas_msg(1)))
+          +            self.assertTrue(self.safety.get_gas_pressed_prev())
+          +            self.assertTrue(self._rx(self._user_gas_msg(0)))
+          +            self.assertFalse(self.safety.get_gas_pressed_prev())
+          +
+          +  def test_other_gas_messages_do_not_replace_missing_configured_gas(self):
+          +    gas_addresses = {0x35, 0x100, 0x105}
+          +    for name in ("ACCELERATOR", "ACCELERATOR_ALT", "ACCELERATOR_BRAKE_ALT"):
+          +      if name == self.GAS_MSG[0]:
+          +        continue
+          +      with self.subTest(other=name):
+          +        self._reset_safety_hooks()
+          +        builders = [build for _, msg, build in self._rx_check_builders() if msg.addr not in gas_addresses]
+          +        for timer in range(0, 2_000_001, 10_000):
+          +          self.safety.set_timer(timer)
+          +          for build in builders:
+          +            self.assertTrue(self._rx(build()))
+          +          self.assertTrue(self._rx(self.packer.make_can_msg_safety(name, self.PT_BUS, {})))
+          +        self.safety.set_controls_allowed(True)
+          +        self.safety.safety_tick()
+          +        self.assertFalse(self.safety.get_controls_allowed())
+          +        self.assertFalse(self.safety.safety_config_valid())
+          +
+             def test_cruise_engaged_prev(self):
+               super().test_cruise_engaged_prev()
+               # driver override is engaged
+          CARNIVAL_RX_PATCH
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          workspace, temp = Path(os.environ['GITHUB_WORKSPACE']), Path(os.environ['RUNNER_TEMP'])
+          source = workspace / 'source'
+          base = 'b875a5105d479d44d448964f27b9d4ab56ab8f8c'
+          expected_tree = '10c1ddf839efd290a77380d41eaca6e8f273e633'
+          expected = {
+              'opendbc/safety/modes/hyundai_canfd.h': ('100644', 'bf79708f0936b13b31a9ec56f77f6004d0a64c5a', '57\t41'),
+              'opendbc/safety/tests/test_hyundai_canfd.py': ('100755', 'f1763c7cbd5c383e894c4f62e4dd707c7ae8ecd5', '40\t0'),
+          }
+          def git(*args, env=None):
+              return subprocess.check_output(['git', '-C', str(source), *args], env=env).decode().strip()
+          assert git('rev-parse', 'HEAD') == base, 'Wrong compatibility base.'
+          assert git('rev-parse', base + '^{tree}') == 'f634645657d2cc9a3d0c78a7f7de4762c8719f43', 'Wrong compatibility tree.'
+          patch = temp / 'carnival-rx.patch'
+          assert hashlib.sha256(patch.read_bytes()).hexdigest() == '8e6063630ca63774fefd60c11fe863fc097271fb882c9227c27bcbe4ff727f3b', 'Patch integrity failure; copy the entire workflow again.'
+          index = temp / 'carnival-rx.index'
+          index.unlink(missing_ok=True)
+          index_env = {**os.environ, 'GIT_INDEX_FILE': str(index)}
+          git('read-tree', base, env=index_env)
+          git('apply', '--cached', '--check', str(patch), env=index_env)
+          git('apply', '--cached', str(patch), env=index_env)
+          git('diff', '--cached', '--check', env=index_env)
+          tree = git('write-tree', env=index_env)
+          assert tree == expected_tree, 'Prepared tree differs from the reviewed RX correction.'
+          assert git('diff', '--numstat', base, tree).splitlines() == [counts + '\t' + path for path, (_, _, counts) in expected.items()], 'Unexpected changes.'
+          entries = []
+          for path, (mode, blob, _) in expected.items():
+              assert git('ls-tree', tree, path) == mode + ' blob ' + blob + '\t' + path, 'Wrong mode/blob: ' + path
+              content = subprocess.check_output(['git', '-C', str(source), 'show', tree + ':' + path]).decode()
+              entries.append({'path': path, 'mode': mode, 'type': 'blob', 'content': content})
+          payload = {'base': base, 'base_tree': git('rev-parse', base + '^{tree}'), 'expected_tree': tree, 'entries': entries,
+                     'message': 'Hyundai CAN FD: select the configured accelerator RX message\n\nRetain the reviewed Carnival compatibility changes. Parked diagnostic validation only; stock-cruise cancellation remains unresolved.\n\nAssisted-by: ChatGPT'}
+          (temp / 'carnival-rx-branch.json').write_text(json.dumps(payload))
+          print('Verified opendbc tree:', tree)
+          PY
+
+      - name: Create the branch or reuse an identical result
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.error, urllib.request
+          from pathlib import Path
+          
+          def github_api(method, path, body=None, missing_ok=False):
+              repo = os.environ['DESTINATION_REPOSITORY']
+              request = urllib.request.Request('https://api.github.com/repos/' + repo + path,
+                  data=None if body is None else json.dumps(body).encode(), method=method,
+                  headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                           'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json',
+                           'X-GitHub-Api-Version': '2026-03-10'})
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  if missing_ok and error.code == 404:
+                      return None
+                  try:
+                      detail = json.load(error).get('message', '')
+                  except (ValueError, OSError, AttributeError):
+                      detail = ''
+                  raise RuntimeError(f'GitHub {method} {path} failed (HTTP {error.code}): {detail}. No existing branch is overwritten by this helper.') from None
+          
+          def publish_branch(api, repo, branch, payload):
+              metadata = api('GET', '')
+              assert metadata['full_name'] == repo and metadata['fork'] and not metadata['private'], 'Wrong destination fork.'
+              parent = api('GET', '/git/commits/' + payload['base'])
+              assert parent['tree']['sha'] == payload['base_tree'], 'Destination base tree differs.'
+              existing = api('GET', '/git/ref/heads/' + branch, missing_ok=True)
+              if existing:
+                  assert existing['object']['type'] == 'commit', 'Existing ref is not a commit.'
+                  commit = api('GET', '/git/commits/' + existing['object']['sha'])
+                  assert commit['tree']['sha'] == payload['expected_tree'], 'Existing RX branch differs; stop. This helper will not overwrite it.'
+                  assert [p['sha'] for p in commit['parents']] == [payload['base']], 'Existing RX branch has different history; stop.'
+                  return existing['object']['sha'], True
+              tree = api('POST', '/git/trees', {'base_tree': payload['base_tree'], 'tree': payload['entries']})
+              assert tree['sha'] == payload['expected_tree'], 'GitHub returned a different tree.'
+              commit = api('POST', '/git/commits', {'message': payload['message'], 'tree': tree['sha'], 'parents': [payload['base']]})
+              assert commit['tree']['sha'] == payload['expected_tree'] and [p['sha'] for p in commit['parents']] == [payload['base']], 'Unexpected created commit.'
+              created = api('POST', '/git/refs', {'ref': 'refs/heads/' + branch, 'sha': commit['sha']})
+              assert created['ref'] == 'refs/heads/' + branch and created['object']['sha'] == commit['sha'], 'Unexpected created reference.'
+              return commit['sha'], False
+          
+          if __name__ == '__main__':
+              repo, branch = os.environ['DESTINATION_REPOSITORY'], 'carnival-2026-rxcheck'
+              payload = json.loads((Path(os.environ['RUNNER_TEMP']) / 'carnival-rx-branch.json').read_text())
+              commit, reused = publish_branch(github_api, repo, branch, payload)
+              summary = ('## Carnival RX branch ready for parked diagnostics\n\n'
+                         + f'- Branch: https://github.com/{repo}/tree/{branch}\n'
+                         + f'- Commit: `{commit}`\n'
+                         + f'- Verified tree: `{payload["expected_tree"]}`\n'
+                         + f'- Matching existing branch reused: `{reused}`\n')
+              if 'opendbc' in payload:
+                  summary += f'- Pinned opendbc commit: `{payload["opendbc"]}`\n'
+                  summary += '- Application diff: https://github.com/jakeloggins/openpilot/compare/carnival-2026-test...carnival-2026-rxcheck\n'
+              summary += ('- Internal draft PR comparison: https://github.com/jakeloggins/opendbc/compare/carnival-2026-lxs...carnival-2026-rxcheck?expand=1\n\n'
+                          'This helper creates source only. The existing test/baseline branches and upstream PR are unchanged. '
+                          'Cruise cancellation is unresolved: use the parked diagnostic guide; this is not ready for an engaged driving test. '
+                          'Create the internal draft PR yourself if remote CI/review is desired; no PR was created by this helper.\n')
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
+                  output.write(summary)
+              print(summary)
+          PY
